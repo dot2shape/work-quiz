@@ -115,7 +115,7 @@ node scripts/dict/load.mjs --recalc-only --remote                               
 ## 운영 특성 (Durable Objects)
 
 - 방 코드는 Durable Object 이름입니다. 만들어진 방만 `created` 플래그가 있어 임의 코드 접속은 거부됩니다.
-- 전원 퇴장 시 로비면 즉시 삭제, 게임 중이면 10분 뒤 alarm 으로 삭제됩니다.
+- 전원 퇴장해도 바로 지우지 않고 alarm 으로 삭제합니다: 로비는 30분(`emptyLobbyTtlSeconds`), 게임 중은 10분(`emptyRoomTtlSeconds`). 링크를 공유하러 앱을 옮기거나 새로고침해 소켓이 끊겨도 같은 코드로 다시 들어올 수 있어야 하기 때문입니다.
 - 플레이어·점수는 메모리에만 있습니다. 재배포 시 진행 중인 게임은 끊기고, 클라이언트는 토큰으로 재접속하지만 새 플레이어로 들어옵니다.
 
 ## README 캡처 갱신

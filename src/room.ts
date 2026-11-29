@@ -26,7 +26,12 @@ export const MAX_NICKNAME_LEN = 12;
 export const WORD_LENGTH_MODES: Record<number, string> = { 0: "자유", 2: "두글자", 3: "세글자" };
 
 /** 플레이어에게 그대로 보여 줄 수 있는 오류 메시지. */
-export class RoomError extends Error {}
+export class RoomError extends Error {
+  /** 클라이언트가 문구와 무관하게 분기할 수 있는 기계용 코드(예: room_not_found). */
+  constructor(message: string, readonly code?: string) {
+    super(message);
+  }
+}
 
 export class CancelledError extends Error {
   constructor() {

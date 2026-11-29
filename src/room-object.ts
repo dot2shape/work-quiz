@@ -4,13 +4,14 @@
  * - 방 코드 → `idFromName(code)` 로 항상 같은 인스턴스에 도달한다.
  * - 방이 실제로 만들어졌는지는 storage 의 `created` 플래그로 구분한다(코드만 아는 임의 접속 차단).
  * - 플레이어·점수는 메모리에만 두고(원본 FastAPI 판과 동일), 소켓이 하나라도 살아 있으면 객체가 유지된다.
- * - 전원 퇴장: 로비면 즉시 삭제, 게임 중이면 TTL 뒤 알람으로 삭제한다.
+ * - 전원 퇴장: 로비든 게임 중이든 즉시 지우지 않고 TTL 뒤 알람으로 삭제한다. 링크를 공유하러 앱을 옮기거나
+ *   새로고침하느라 소켓이 잠깐 끊겨도 같은 링크로 다시 들어올 수 있어야 한다(지우면 '존재하지 않는 방 코드').
  */
 import type { Dictionary } from "./dictionary";
 import { buildBaseDictionary, buildDictionary } from "./dictionary-build";
 import type { Env } from "./env";
 import { type Message, type Player, Room, RoomError } from "./room";
-import { loadSettings } from "./settings";
+import { emptyRoomTtl, loadSettings } from "./settings";
 import seedWords from "../data/seed_words.txt";
 
 const CREATED_KEY = "created";
@@ -53,12 +54,17 @@ export class RoomObject implements DurableObject {
     const mode = url.searchParams.get("mode") === "create" ? "create" : "join";
     const pair = new WebSocketPair();
     const [client, server] = [pair[0], pair[1]];
+    this.attach(server, mode);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  /** 서버 쪽 소켓을 받아 이벤트를 연결한다. */
+  private attach(server: WebSocket, mode: "create" | "join"): void {
     server.accept();
     this.attachments.set(server, { player: null, mode });
     server.addEventListener("message", (ev) => void this.onMessage(server, ev));
     server.addEventListener("close", () => void this.onClose(server));
     server.addEventListener("error", () => void this.onClose(server));
-    return new Response(null, { status: 101, webSocket: client });
   }
 
   // ── 알람: 전원 퇴장 후 TTL 경과 ──────────────────────────────
@@ -142,7 +148,7 @@ export class RoomObject implements DurableObject {
       }
     } catch (err) {
       if (err instanceof RoomError) {
-        this.reply(ws, { type: "error", message: err.message });
+        this.reply(ws, { type: "error", message: err.message, ...(err.code ? { code: err.code } : {}) });
       } else {
         console.error("웹소켓 처리 오류", err);
         this.reply(ws, { type: "error", message: "서버 오류가 발생했습니다" });
@@ -156,7 +162,7 @@ export class RoomObject implements DurableObject {
       if (att.mode !== "create" || created) throw new RoomError("방을 만들 수 없습니다. 새로 고침 후 다시 시도해 주세요");
       await this.ctx.storage.put(CREATED_KEY, true);
     } else if (!created) {
-      throw new RoomError("존재하지 않는 방 코드입니다");
+      throw new RoomError("존재하지 않는 방 코드입니다", "room_not_found");
     }
     if (!this.room) {
       this.room = new Room(this.code, this.dictionary, loadSettings(this.env), this.broadcast, this.send);
@@ -187,12 +193,9 @@ export class RoomObject implements DurableObject {
     else return; // 같은 자리에 새 소켓이 이미 붙어 있다(재접속)
     this.room.disconnect(player.id);
     if (this.room.isEmpty()) {
-      if (this.room.phase === "lobby") {
-        await this.destroy(); // 로비에서 전원 퇴장하면 바로 정리
-      } else {
-        const ttl = loadSettings(this.env).emptyRoomTtlSeconds;
-        await this.ctx.storage.setAlarm(Date.now() + ttl * 1000);
-      }
+      // 바로 지우지 않는다: 돌아올 사람이 같은 코드로 다시 들어올 수 있도록 유예를 두고, 알람이 정리한다.
+      const ttl = emptyRoomTtl(loadSettings(this.env), this.room.phase);
+      await this.ctx.storage.setAlarm(Date.now() + ttl * 1000);
       return;
     }
     await this.broadcast(this.room.state());
