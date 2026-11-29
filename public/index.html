@@ -48,8 +48,9 @@ input[type=text] {
 }
 input[type=text]::placeholder { color: var(--paper-dim); }
 input[type=text]:focus { border-color: var(--sand); outline: none; }
-/* 잠긴 답 입력창: disabled 대신 readonly로 잠가 포커스(모바일 키보드)를 유지한다 */
-input[type=text][aria-disabled=true] { opacity: .45; cursor: not-allowed; }
+/* 잠긴 답 입력창(카운트다운·라운드 종료·쿨다운): readonly·disabled 로 잠그지 않는다. 그러면 모바일에서 키보드가
+   올라온 상태를 이어 가지 못하고, 잠금이 풀려도 키보드가 다시 뜨지 않는다. 겉모습만 흐리게 하고 제출은 막는다. */
+input[type=text][aria-disabled=true] { opacity: .45; }
 .screen { padding-top: 32px; }
 .screen:not(.active) { display: none !important; }
 .screen.active { display: block; }
@@ -122,6 +123,16 @@ a { color: var(--sand); }
 .used { margin-top: 20px; }
 .used ul { list-style: none; padding: 0; margin: 6px 0 0; display: flex; flex-wrap: wrap; gap: 6px; }
 .used li { font-size: 13px; padding: 4px 10px; border-radius: 999px; background: var(--ink-2); }
+/* 낮은 화면(대부분의 폰): 가상 키보드가 올라와도 입력창이 보이도록 제시어 영역을 줄인다.
+   키보드를 뺀 가시 영역은 폰에서 보통 330~370px 이라 입력창 아래끝이 그 안에 들어와야 한다. */
+@media (max-height: 760px) {
+  #screen-game { padding-top: 12px; }
+  .stage { min-height: 150px; margin: 4px 0; }
+  .prompt { font-size: clamp(88px, 28vw, 140px); }
+  .answer { margin-top: 10px; }
+  .answer input { padding: 10px 14px; }
+  .feedback { margin: 6px 0 8px; }
+}
 
 /* 종료 */
 .result { text-align: center; padding: 24px 0 8px; }
@@ -149,7 +160,7 @@ a { color: var(--sand); }
     <button type="submit" id="btn-create">새 방 만들기</button>
     <p class="or muted small">또는 친구가 준 코드로</p>
     <div class="row">
-      <input type="text" id="room-code" placeholder="방 코드 6자리" maxlength="6" style="text-transform:uppercase">
+      <input type="text" id="room-code" placeholder="방 코드 6자리" maxlength="6" style="text-transform:uppercase" autocapitalize="characters" autocorrect="off" spellcheck="false">
       <button type="button" class="quiet" id="btn-join">입장</button>
     </div>
   </form>
@@ -198,7 +209,7 @@ a { color: var(--sand); }
   </div>
   <div class="timer" id="timer"><b id="timer-bar"></b></div>
   <form class="answer" id="answer-form" autocomplete="off">
-    <input type="text" id="word" placeholder="이 글자로 시작하는 단어" maxlength="20" readonly aria-disabled="true" inputmode="text" enterkeyhint="send">
+    <input type="text" id="word" placeholder="이 글자로 시작하는 단어" maxlength="20" aria-disabled="true" inputmode="text" enterkeyhint="send" autocapitalize="none" autocorrect="off" spellcheck="false">
   </form>
   <div class="feedback" id="feedback"></div>
   <div class="winner-line" id="winner-line"></div>
@@ -236,7 +247,7 @@ a { color: var(--sand); }
 
   let ws = null, me = null, room = null, roundSeconds = 20, cooldownTimer = null, reconnectTimer = null;
   let pendingAction = null; // 연결되면 보낼 첫 메시지
-  // 답 입력창 잠금 상태. disabled는 포커스를 빼앗아 모바일 키보드가 닫히므로 readonly로만 잠근다.
+  // 답 입력창 잠금 상태(겉모습·제출 차단용). disabled·readonly 는 포커스/키보드를 잃게 하므로 쓰지 않는다.
   let roundOpen = false, cooling = false, composing = false, clearAfterComposition = false;
 
   const toast = (msg) => { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), 2200); };
@@ -247,18 +258,39 @@ a { color: var(--sand); }
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     // 기존 방은 코드를 URL에 실어 해당 방(Durable Object)으로 바로 연결한다. 새 방은 서버가 코드를 발급한다.
     const query = firstMessage?.type === 'join_room' && firstMessage.code ? `?code=${encodeURIComponent(firstMessage.code)}` : '';
-    ws = new WebSocket(`${proto}://${location.host}/ws${query}`);
-    ws.onopen = () => { if (pendingAction) { send(pendingAction); pendingAction = null; } };
-    ws.onmessage = (ev) => { try { handle(JSON.parse(ev.data)); } catch (e) { console.error(e); } };
-    ws.onclose = () => {
+    const sock = new WebSocket(`${proto}://${location.host}/ws${query}`);
+    ws = sock;
+    sock.onopen = () => { if (pendingAction) { send(pendingAction); pendingAction = null; } };
+    sock.onmessage = (ev) => { if (ws !== sock) return; try { handle(JSON.parse(ev.data)); } catch (e) { console.error(e); } };
+    sock.onclose = () => {
+      if (ws !== sock) return; // 이미 새 소켓으로 갈아탔다(늦게 도착한 close 가 새 연결을 지우지 않게)
       ws = null;
       const s = loadSession();
       if (s && me) { // 게임 중 끊김 → 같은 자리로 재접속
         $('feedback').textContent = '연결이 끊겼습니다. 다시 연결 중…'; $('feedback').className = 'feedback bad';
-        reconnectTimer = setTimeout(() => connect({ type: 'join_room', code: s.code, nickname: s.nickname, token: s.token }), 1200);
+        reconnectTimer = setTimeout(rejoin, 1200);
       }
     };
   }
+  function rejoin() {
+    const s = loadSession(); if (!s || !me) return;
+    clearTimeout(reconnectTimer);
+    connect({ type: 'join_room', code: s.code, nickname: s.nickname, token: s.token });
+  }
+  // 폰에서 다른 앱(메신저로 링크 공유 등)에 갔다 오면 소켓이 조용히 죽어 있을 수 있다. 돌아오면 바로 확인하고 다시 붙는다.
+  let pongTimer = null;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible' || !me) return;
+    if (ws && ws.readyState === 0) return; // 연결 중
+    if (!ws || ws.readyState > 1) { rejoin(); return; }
+    clearTimeout(pongTimer);
+    send({ type: 'ping' });
+    pongTimer = setTimeout(() => { // 응답이 없으면 죽은 소켓이다
+      const dead = ws; ws = null;
+      if (dead) { dead.onclose = null; try { dead.close(); } catch {} }
+      rejoin();
+    }, 2500);
+  });
   const send = (msg) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg)); };
 
   // ── 메시지 처리 ──────────────────────────────────────
@@ -275,11 +307,23 @@ a { color: var(--sand); }
       case 'round_end': onRoundEnd(msg); break;
       case 'game_over': onGameOver(msg); break;
       case 'submit_result': onSubmitResult(msg); break;
+      case 'pong': clearTimeout(pongTimer); break;
       case 'error':
         toast(msg.message);
-        if (!me) { $('enter-note').textContent = msg.message; }
+        if (!me) { saveSession(null); $('enter-note').textContent = msg.message; } // 입장 실패 시 세션을 비워 다음 시도를 막지 않는다
+        else if (msg.code === 'room_not_found') leaveRoom(msg.message); // 재접속하려던 방이 이미 정리됐다
         break;
     }
+  }
+  // 방이 없어진 뒤에는 재접속을 되풀이하지 않고 입장 화면으로 돌아간다.
+  function leaveRoom(note) {
+    clearTimeout(reconnectTimer); clearTimeout(pongTimer);
+    saveSession(null); me = null; room = null;
+    const old = ws; ws = null; if (old) { old.onclose = null; try { old.close(); } catch {} }
+    setInput(false);
+    history.replaceState(null, '', '/');
+    show('enter');
+    $('enter-note').textContent = `${note}. 새 방을 만들거나 친구에게 코드를 다시 받아 입장해 주세요`;
   }
 
   function onState(s) {
@@ -340,7 +384,7 @@ a { color: var(--sand); }
     show('game');
     $('stampmark').hidden = true; $('winner-line').textContent = ''; $('feedback').textContent = ''; $('feedback').className = 'feedback';
     setInput(false); setTimer(1, false);
-    const p = $('prompt'); p.textContent = v; p.className = 'prompt count'; $('hint').textContent = '곧 제시어가 나옵니다. 입력은 잠겨 있어요';
+    const p = $('prompt'); p.textContent = v; p.className = 'prompt count'; $('hint').textContent = '곧 제시어가 나옵니다. 입력창을 눌러 키보드를 미리 열어 두세요';
   }
   function onRoundStart(m) {
     $('game-round').textContent = m.round;
@@ -387,22 +431,26 @@ a { color: var(--sand); }
   // on: 라운드 진행 중(제시어 공개) 여부. 같은 상태가 반복돼도(room_state 재수신) 입력 중인 값을 지우지 않는다.
   function setInput(on) {
     const input = $('word');
-    if (on && !roundOpen) input.value = ''; // 새 라운드가 열릴 때만 비운다
-    if (!on) {
-      cooling = false; clearTimeout(cooldownTimer);
-      // 조합 중에 라운드가 닫히면 IME 조합이 다음 라운드까지 이어져 새 입력을 삼킨다. blur로 조합을 확정해 끊는다
-      // (확정된 글자는 다음 라운드가 열릴 때 비워지고, 그때 다시 포커스한다).
-      if (roundOpen && composing && document.activeElement === input) input.blur();
+    if (on && !roundOpen) { // 새 라운드가 열릴 때만 비운다(잠겨 있는 동안 친 글자·끝나지 않은 IME 조합도 함께 버린다)
+      input.value = ''; composing = false; clearAfterComposition = false;
     }
+    if (!on) { cooling = false; clearTimeout(cooldownTimer); }
     roundOpen = on; applyLock();
   }
+  // 잠금은 겉모습(흐림)과 제출 차단일 뿐 입력창 자체는 항상 편집 가능하다. 포커스를 한 번도 놓지 않으므로 모바일에서
+  // 사용자가 직접 눌러 올린 키보드가 라운드가 바뀌어도 유지된다(프로그램 focus()는 iOS·안드로이드에서 키보드를 못 올린다).
   function applyLock() {
     const input = $('word'), locked = !roundOpen || cooling;
-    input.readOnly = locked;
     if (locked) input.setAttribute('aria-disabled', 'true'); else input.removeAttribute('aria-disabled');
-    // 잠금이 풀리면 입력창으로 포커스. 이미 포커스가 있으면 다시 걸지 않는다(IME 조합 보호).
-    if (!locked && document.activeElement !== input) input.focus({ preventScroll: true });
+    // 잠금이 풀리면 입력창으로 포커스(데스크톱·이미 키보드가 열려 있는 폰). 이미 포커스가 있으면 다시 걸지 않는다(IME 조합 보호).
+    if (!locked && document.activeElement !== input) { input.focus({ preventScroll: true }); keepInputVisible(); }
   }
+  // 가상 키보드가 올라오면 보이는 영역이 줄어든다. 입력창이 키보드에 가리면 가장자리까지만 스크롤한다.
+  function keepInputVisible() {
+    const input = $('word');
+    if (document.activeElement === input) input.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+  }
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', keepInputVisible);
   // 타이머 막대는 표시용일 뿐, 판정은 서버가 한다
   function setTimer(scale, animate) { const t = $('timer'), b = $('timer-bar'); t.classList.remove('run'); b.style.transition = 'none'; b.style.transform = `scaleX(${scale})`; }
   function runTimer(ms) {
@@ -430,6 +478,14 @@ a { color: var(--sand); }
     if (composing) clearAfterComposition = true; else input.value = '';
   });
   $('word').addEventListener('compositionstart', () => { composing = true; });
+  // 잠긴 동안(카운트다운·쿨다운·라운드 종료) 친 글자는 버린다. 조합 중이면 조합이 끝난 뒤 비운다.
+  $('word').addEventListener('input', () => {
+    if (roundOpen && !cooling) return;
+    if (composing) clearAfterComposition = true; else $('word').value = '';
+  });
+  $('word').addEventListener('blur', () => { composing = false; }); // 조합이 끊기면 compositionend 가 오지 않을 수 있다
+  // 제시어 영역·입력창 주변을 눌러도 입력창에 포커스(사용자 제스처 안이라 폰에서 키보드가 올라온다)
+  document.querySelector('.stage').addEventListener('pointerup', () => { const i = $('word'); if (document.activeElement !== i) i.focus(); });
   $('word').addEventListener('compositionend', () => {
     composing = false;
     if (clearAfterComposition) { clearAfterComposition = false; setTimeout(() => { $('word').value = ''; }, 0); }
@@ -451,9 +507,6 @@ a { color: var(--sand); }
     $('room-code').value = urlCode; $('enter-note').textContent = `초대받은 방 코드 ${urlCode} — 닉네임을 입력하고 입장을 누르세요`;
     $('nickname').focus();
   }
-  // 입장 실패(방 없음 등) 시 세션을 비워 다음 시도를 막지 않는다
-  const origHandle = handle;
-  handle = function (msg) { if (msg.type === 'error' && !me) saveSession(null); return origHandle(msg); };
 })();
 </script>
 </body>
